@@ -1,5 +1,7 @@
-//! The one part that differs between systems: asking the person to approve a signature.
-//! A macOS version would add a file here that uses the Keychain with Touch ID.
+//! The parts that differ between systems: asking the person to approve a signature, and to
+//! allow another model. A macOS version would add files here, using the Keychain with Touch ID.
+
+use std::time::Duration;
 
 use zeroize::Zeroizing;
 
@@ -41,10 +43,42 @@ pub trait Approver: Send + Sync {
     fn delete(&self) -> Result<(), ApprovalError>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Answer {
+    Yes,
+    No,
+    /// The time ran out, or the app stopped waiting.
+    Nobody,
+    /// This system can't show the question.
+    Unavailable,
+}
+
+/// Asks the person outside Claude's app, for apps that can't show a question from a server.
+pub trait Asker: Send + Sync {
+    /// Blocks until an answer, `wait` has passed or `give_up` says so.
+    fn ask(&self, text: &str, wait: Duration, give_up: &(dyn Fn() -> bool + Sync)) -> Answer;
+}
+
+#[cfg(windows)]
+mod windows_ask;
+#[cfg(windows)]
+pub use windows_ask::WindowsAsker as SystemAsker;
+
 #[cfg(windows)]
 mod windows_hello;
 #[cfg(windows)]
 pub use windows_hello::WindowsHello as SystemApprover;
+
+#[cfg(not(windows))]
+pub struct SystemAsker;
+
+#[cfg(not(windows))]
+impl Asker for SystemAsker {
+    fn ask(&self, _: &str, _: Duration, _: &(dyn Fn() -> bool + Sync)) -> Answer {
+        Answer::Unavailable
+    }
+}
 
 #[cfg(not(windows))]
 pub struct SystemApprover;

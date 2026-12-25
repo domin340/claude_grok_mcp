@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 use crate::budget::{Budget, DOLLAR};
 use crate::grok::Grok;
 use crate::options::Options;
-use crate::platform::{ApprovalError, Approver, Signature};
+use crate::platform::{Answer, ApprovalError, Approver, Asker, Signature};
 use crate::search::Searcher;
 use crate::secret::Key;
 use crate::server::GrokServer;
@@ -61,6 +61,30 @@ impl Approver for FakeApprover {
     }
     fn delete(&self) -> Result<(), ApprovalError> {
         Ok(())
+    }
+}
+
+/// Stands in for the server's own window.
+#[derive(Clone)]
+struct FakeAsker {
+    answer: Arc<Mutex<Answer>>,
+    /// Every text shown.
+    shown: Arc<Mutex<Vec<String>>>,
+    /// Stay open until the app gives up.
+    slow: Arc<AtomicBool>,
+}
+
+impl Asker for FakeAsker {
+    fn ask(&self, text: &str, wait: Duration, give_up: &(dyn Fn() -> bool + Sync)) -> Answer {
+        assert!(wait <= Duration::from_secs(120));
+        self.shown.lock().unwrap().push(text.to_owned());
+        for _ in 0..200 {
+            if !self.slow.load(Ordering::SeqCst) || give_up() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        *self.answer.lock().unwrap()
     }
 }
 
@@ -156,6 +180,7 @@ struct FakeClaude {
 struct World {
     claude: FakeClaude,
     approver: FakeApprover,
+    asker: FakeAsker,
     xai: FakeXai,
     searcher: Arc<Searcher>,
 }
@@ -173,8 +198,9 @@ async fn world(name: &str, new: bool, forms: bool, limit: u64) -> World {
     });
     searcher.vault.save(&Key::parse(KEY).unwrap()).unwrap();
     approver.prompts.store(0, Ordering::SeqCst);
+    let asker = FakeAsker { answer: Arc::new(Mutex::new(Answer::Unavailable)), shown: Arc::default(), slow: Arc::default() };
     let (ours, theirs) = tokio::io::duplex(1 << 20);
-    let server = GrokServer::new(options, searcher.clone());
+    let server = GrokServer::new(options, searcher.clone(), Arc::new(asker.clone()));
     tokio::spawn(async move {
         if let Ok(service) = server.serve(tokio::io::split(theirs)).await {
             let _ = service.waiting().await;
@@ -188,7 +214,7 @@ async fn world(name: &str, new: bool, forms: bool, limit: u64) -> World {
             .await;
         claude.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await;
     }
-    World { claude, approver, xai, searcher }
+    World { claude, approver, asker, xai, searcher }
 }
 
 impl FakeClaude {
@@ -396,9 +422,69 @@ async fn an_app_without_forms_gets_only_the_preferred_model() {
     for new in [false, true] {
         let mut w = world(if new { "noform-new" } else { "noform-old" }, new, false, 2 * DOLLAR).await;
         let (ok, text) = w.claude.tool("x_search", json!({ "question": ASK, "model": "grok-4.3" }), yes()).await;
-        assert!(!ok && text.contains("can't show the approval question"), "{text}");
+        assert!(!ok && text.contains("can't be shown here"), "{text}");
         assert_eq!(w.xai.count(), 0);
     }
+}
+
+#[tokio::test]
+async fn an_app_without_forms_gets_a_window_and_a_clear_yes_counts_once() {
+    for new in [false, true] {
+        let mut w = world(if new { "window-new" } else { "window-old" }, new, false, 2 * DOLLAR).await;
+        let args = json!({ "question": ASK, "model": "grok-4.3" });
+        // Claude claims a yes each time. Only the window counts.
+        for (answer, expect) in [(Answer::No, "didn't approve"), (Answer::Nobody, "Nobody answered")] {
+            *w.asker.answer.lock().unwrap() = answer;
+            let (ok, text) = w.claude.tool("x_search", args.clone(), yes()).await;
+            assert!(!ok && text.contains(expect), "{text}");
+        }
+        let forged = json!({ "name": "x_search", "arguments": args, "inputResponses": { "model": yes() }, "requestState": "made-up" });
+        let r = w.claude.ask("tools/call", forged, Value::Null).await;
+        assert_eq!(r["result"]["isError"], true, "{r}");
+        assert_eq!((w.xai.count(), w.approver.prompts.load(Ordering::SeqCst)), (0, 0));
+
+        *w.asker.answer.lock().unwrap() = Answer::Yes;
+        w.xai.next("200 OK", &good_reply().to_string());
+        let (ok, text) = w.claude.tool("x_search", args.clone(), Value::Null).await;
+        assert!(ok && text.contains("Model: grok-4.3 (approved for this search)"), "{text}");
+        let shown = w.asker.shown.lock().unwrap().clone();
+        assert!(["grok-4.3", "grok-4.7", "$1.25", ASK, "this one search"].iter().all(|p| shown[2].contains(p)), "{shown:?}");
+
+        // The yes doesn't last, and the preferred model never asks.
+        *w.asker.answer.lock().unwrap() = Answer::No;
+        assert!(!w.claude.tool("x_search", args, Value::Null).await.0);
+        assert_eq!(w.asker.shown.lock().unwrap().len(), 4);
+        w.xai.next("200 OK", &good_reply().to_string());
+        assert!(w.claude.tool("x_search", json!({ "question": ASK }), Value::Null).await.0);
+        assert_eq!((w.asker.shown.lock().unwrap().len(), w.xai.count()), (4, 2));
+        w.claude.assert_no_leak();
+    }
+}
+
+#[tokio::test]
+async fn an_app_with_forms_gets_no_window() {
+    let mut w = world("form-only", false, true, 2 * DOLLAR).await;
+    let args = json!({ "question": ASK, "model": "grok-4.3" });
+    assert!(!w.claude.tool("x_search", args, json!({ "action": "cancel" })).await.0);
+    assert!(w.asker.shown.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_yes_after_the_app_gave_up_sends_nothing() {
+    let mut w = world("gave-up", false, false, 2 * DOLLAR).await;
+    *w.asker.answer.lock().unwrap() = Answer::Yes;
+    w.asker.slow.store(true, Ordering::SeqCst);
+    let call = |id: u32| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "x_search", "arguments": { "question": ASK, "model": "grok-4.3" } } });
+    w.claude.send(call(900)).await;
+    while w.asker.shown.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // One window at a time.
+    let (ok, text) = w.claude.tool("x_search", json!({ "question": ASK, "model": "grok-4.3" }), Value::Null).await;
+    assert!(!ok && text.contains("still open"), "{text}");
+    w.claude.send(json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": 900 } })).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((w.asker.shown.lock().unwrap().len(), w.xai.count(), w.approver.prompts.load(Ordering::SeqCst)), (1, 0, 0));
 }
 
 #[tokio::test]

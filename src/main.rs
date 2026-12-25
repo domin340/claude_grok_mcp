@@ -22,7 +22,7 @@ use zeroize::Zeroizing;
 use budget::Budget;
 use grok::Grok;
 use options::Options;
-use platform::SystemApprover;
+use platform::{SystemApprover, SystemAsker};
 use search::Searcher;
 use secret::Key;
 use server::GrokServer;
@@ -105,7 +105,7 @@ fn serve(options: Options, searcher: Searcher) -> Result<(), String> {
                 idle.vault.wipe_if_idle();
             }
         });
-        let service = GrokServer::new(options, searcher.clone())
+        let service = GrokServer::new(options, searcher.clone(), Arc::new(SystemAsker))
             .serve(rmcp::transport::stdio())
             .await
             .map_err(|_| "Claude did not complete the connection")?;
