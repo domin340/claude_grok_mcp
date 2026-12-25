@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Use another Grok model?</title>
+<style>
+  :root {
+    --text: var(--color-text-primary, light-dark(#141413, #faf9f5));
+    --quiet: var(--color-text-secondary, light-dark(#3d3d3a, #c2c0b6));
+    --line: var(--color-border-secondary, light-dark(#1f1e1d4d, #dedcd14d));
+  }
+  html, body { margin: 0; background: transparent; }
+  body { font: 14px/1.4 system-ui, sans-serif; color: var(--text); }
+  main {
+    margin: 1px; padding: 16px;
+    border: 1px solid var(--line); border-radius: var(--border-radius-xl, 12px);
+    background: var(--color-background-primary, light-dark(#fff, #30302e));
+  }
+  h1 { margin: 0 0 4px; font-size: 16px; font-weight: 600; }
+  p { margin: 0; overflow-wrap: anywhere; }
+  .quiet { color: var(--quiet); }
+  #search { margin: 12px 0; padding-left: 12px; border-left: 2px solid var(--line); }
+  #buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+  button {
+    min-height: 44px; padding: 0 16px; font: inherit; font-weight: 500; cursor: pointer;
+    color: var(--text); background: transparent;
+    border: 1px solid var(--line); border-radius: var(--border-radius-md, 8px);
+  }
+  #allow {
+    color: var(--color-text-inverse, light-dark(#fff, #141413));
+    background: var(--color-background-inverse, light-dark(#141413, #faf9f5));
+    border-color: transparent;
+  }
+  button:disabled { opacity: .5; cursor: default; }
+  button:focus-visible { outline: 2px solid var(--color-ring-info, #4682d5); outline-offset: 2px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Preparing the question…</h1>
+  <div id="question" hidden>
+    <p class="quiet" id="instead"></p>
+    <p id="search"></p>
+    <p class="quiet" id="price"></p>
+    <div id="buttons">
+      <button id="allow" disabled>Allow once</button>
+      <button id="deny" disabled>Don't allow</button>
+    </div>
+  </div>
+  <p class="quiet" id="note" role="status" hidden></p>
+</main>
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const waiting = new Map();
+  let nextId = 0, open = null, ready = false, resultSeen = false;
+
+  const post = message => window.parent.postMessage({ jsonrpc: "2.0", ...message }, "*");
+  const ask = (method, params) => new Promise(resolve => {
+    const id = ++nextId;
+    const timer = setTimeout(() => { waiting.delete(id); resolve(null); }, 30000);
+    waiting.set(id, result => { clearTimeout(timer); resolve(result); });
+    post({ id, method, params });
+  });
+  const tool = async (name, args) => {
+    const result = await ask("tools/call", { name, arguments: args });
+    try { return result.isError ? null : JSON.parse(result.content[0].text); } catch { return null; }
+  };
+  const resize = () => {
+    if (ready) post({ method: "ui/notifications/size-changed", params: { height: Math.ceil(document.querySelector("main").getBoundingClientRect().height) + 2 } });
+  };
+  const context = c => {
+    if (c?.theme === "light" || c?.theme === "dark") document.documentElement.style.colorScheme = c.theme;
+    for (const [name, value] of Object.entries(c?.styles?.variables ?? {}))
+      if (/^--(color|border-radius)-[a-z0-9-]+$/.test(name) && typeof value === "string") document.documentElement.style.setProperty(name, value);
+  };
+  // Only ever plain text: the search is Claude's wording.
+  const finish = (title, note) => {
+    open = null;
+    $("question").hidden = true;
+    $("title").textContent = title;
+    $("note").textContent = note;
+    $("note").hidden = !note;
+  };
+
+  async function decide(event, decision) {
+    if (!event.isTrusted || !open) return;
+    const { request, id, shown } = open;
+    open = null;
+    $("allow").disabled = $("deny").disabled = true;
+    const answer = await tool("card_answer", { request, id, decision });
+    if (answer?.state === "deny") return finish("Not allowed", "Nothing was sent to " + shown.model + ".");
+    if (answer?.state === "elsewhere") return elsewhere();
+    if (answer?.state === "closed") { finish("This question is closed", ""); return look(); }
+    if (answer?.state !== "allow") return finish("Your answer wasn't saved", "Nothing was sent. Ask Claude to try again.");
+    if (!answer.ended) return finish("Allowed once", "Claude searches with " + shown.model + " now. Windows Hello may ask for your approval. If nothing happens, tell Claude to continue.");
+    const text = "I allowed " + shown.model + " for this search. Continue with request " + request + ".";
+    finish("Allowed once", "One more step: send this to Claude: " + text);
+    const sent = await ask("ui/message", { role: "user", content: [{ type: "text", text }] });
+    if (sent && !sent.isError) $("note").textContent = "If a message is waiting in the box below, press Send so Claude can search.";
+  }
+  const elsewhere = () => finish("The question can't be answered here", "This app can't tell your click from Claude's own requests, so nothing was sent to another model. Your preferred model still works.");
+  $("allow").onclick = e => decide(e, "allow");
+  $("deny").onclick = e => decide(e, "deny");
+
+  async function look() {
+    for (let turn = 0; turn < 150; turn++) {
+      const found = await tool("card_question", {});
+      if (found?.state === "elsewhere") return elsewhere();
+      if (found?.state === "open") {
+        const { model, preferred, price, search } = found.shown;
+        $("title").textContent = "Use " + model + " for this search?";
+        $("instead").textContent = "Claude wants to use it instead of your preferred " + preferred + ".";
+        $("search").textContent = "Search: “" + search + "”";
+        $("price").textContent = "Price: " + price;
+        $("question").hidden = false;
+        open = found;
+        // A click meant for something else shouldn't land on a button that has just appeared.
+        setTimeout(() => { $("allow").disabled = $("deny").disabled = false; }, 500);
+        return;
+      }
+      if (resultSeen && turn > 2) break;
+      await new Promise(next => setTimeout(next, turn < 60 ? 500 : 2000));
+    }
+    finish("This question is closed", "");
+  }
+
+  window.addEventListener("message", event => {
+    const message = event.data;
+    if (event.source !== window.parent || message?.jsonrpc !== "2.0") return;
+    if (message.method === "ui/notifications/tool-result" || message.method === "ui/notifications/tool-cancelled") resultSeen = true;
+    else if (message.method === "ui/notifications/host-context-changed") context(message.params);
+    else if (message.method && message.id !== undefined) post({ id: message.id, result: {} });
+    else if (!message.method && waiting.has(message.id)) {
+      const done = waiting.get(message.id);
+      waiting.delete(message.id);
+      done(message.result ?? null);
+    }
+  });
+  new ResizeObserver(resize).observe(document.querySelector("main"));
+  ask("ui/initialize", {
+    protocolVersion: "2026-01-26",
+    appInfo: { name: "grok-mcp question", version: "1" },
+    appCapabilities: { availableDisplayModes: ["inline"] },
+  }).then(result => {
+    context(result?.hostContext);
+    ready = true;
+    post({ method: "ui/notifications/initialized", params: {} });
+    resize();
+    look();
+  });
+})();
+</script>
+</body>
+</html>

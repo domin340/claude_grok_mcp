@@ -1,4 +1,5 @@
 mod budget;
+mod card;
 mod dates;
 mod files;
 mod grok;
@@ -20,9 +21,10 @@ use rmcp::ServiceExt;
 use zeroize::Zeroizing;
 
 use budget::Budget;
+use card::Cards;
 use grok::Grok;
 use options::Options;
-use platform::{SystemApprover, SystemAsker};
+use platform::SystemApprover;
 use search::Searcher;
 use secret::Key;
 use server::GrokServer;
@@ -92,6 +94,7 @@ fn check(searcher: &Searcher, options: &Options) -> Result<(), String> {
 }
 
 fn serve(options: Options, searcher: Searcher) -> Result<(), String> {
+    let folder = files::data_folder().ok_or("your user folder was not found")?;
     let searcher = Arc::new(searcher);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -105,7 +108,7 @@ fn serve(options: Options, searcher: Searcher) -> Result<(), String> {
                 idle.vault.wipe_if_idle();
             }
         });
-        let service = GrokServer::new(options, searcher.clone(), Arc::new(SystemAsker))
+        let service = GrokServer::new(options, searcher.clone(), Cards::new(&folder))
             .serve(rmcp::transport::stdio())
             .await
             .map_err(|_| "Claude did not complete the connection")?;
